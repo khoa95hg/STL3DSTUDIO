@@ -22,7 +22,8 @@ from PySide6.QtGui import (
     QPixmap, QImage, QColor, QPainter, QPainterPath, QPen, QBrush,
     QLinearGradient, QRadialGradient, QFont, QFontMetrics, QPolygonF,
     QSurfaceFormat, QOffscreenSurface, QOpenGLContext, QMatrix4x4,
-    QVector2D, QVector3D, QVector4D, QGuiApplication, QCursor, QAction, QIcon
+    QVector2D, QVector3D, QVector4D, QGuiApplication, QCursor, QAction, QIcon,
+    QIntValidator
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -90,6 +91,42 @@ def get_cache_dir() -> Path:
 
 CACHE_DIR = get_cache_dir()
 SETTINGS_PATH = CACHE_DIR.parent / "settings.json"
+PRINT_HISTORY_PATH = CACHE_DIR.parent / "print_history.json"
+
+
+def normalize_file_key(path: Path | str) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def load_print_history() -> dict[str, int]:
+    try:
+        if PRINT_HISTORY_PATH.exists():
+            raw = json.loads(PRINT_HISTORY_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cleaned: dict[str, int] = {}
+                for k, v in raw.items():
+                    try:
+                        cnt = int(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if cnt > 0 and isinstance(k, str) and k.strip():
+                        cleaned[normalize_file_key(k)] = cnt
+                return cleaned
+    except Exception:
+        pass
+    return {}
+
+
+def save_print_history(history: dict[str, int]):
+    try:
+        PRINT_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        cleaned = {k: int(v) for k, v in history.items() if int(v) > 0}
+        PRINT_HISTORY_PATH.write_text(
+            json.dumps(cleaned, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
 
 def load_app_settings() -> dict:
@@ -1618,6 +1655,7 @@ class GalleryListModel(QAbstractListModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.records: list[dict] = []
+        self._path_to_row: dict[str, int] = {}
 
     def rowCount(self, parent=QModelIndex()) -> int:
         if parent.isValid():
@@ -1643,6 +1681,8 @@ class GalleryListModel(QAbstractListModel):
                 )
             elif rec["status"] == "error":
                 tip += f"\nLỗi: {rec['error']}"
+            pc = rec.get("print_count", 0)
+            tip += f"\nTrạng thái in: Đã in {pc} lần" if pc > 0 else "\nTrạng thái in: Chưa in"
             return tip
         if role == ROLE_RECORD:
             return rec
@@ -1653,9 +1693,45 @@ class GalleryListModel(QAbstractListModel):
     def clear_all(self):
         self.beginResetModel()
         self.records.clear()
+        self._path_to_row.clear()
         self.endResetModel()
 
-    def append_batch(self, items: list) -> list:
+    def find_row_by_path(self, path: Path | str) -> int:
+        return self._path_to_row.get(normalize_file_key(path), -1)
+
+    def set_print_count(self, row: int, count: int) -> bool:
+        if row < 0 or row >= len(self.records):
+            return False
+        count = max(0, int(count))
+        if self.records[row].get("print_count", 0) == count:
+            return False
+        self.records[row]["print_count"] = count
+        idx = self.index(row, 0)
+        self.dataChanged.emit(idx, idx, [ROLE_RECORD, Qt.ToolTipRole])
+        return True
+
+    def reset_all_print_counts(self) -> list[str]:
+        reset_keys: list[str] = []
+        min_r = None
+        max_r = None
+        for row, rec in enumerate(self.records):
+            if rec.get("print_count", 0) > 0:
+                rec["print_count"] = 0
+                reset_keys.append(normalize_file_key(rec["path"]))
+                min_r = row if min_r is None else min(min_r, row)
+                max_r = row if max_r is None else max(max_r, row)
+        if min_r is not None:
+            self.dataChanged.emit(
+                self.index(min_r, 0),
+                self.index(max_r, 0),
+                [ROLE_RECORD, Qt.ToolTipRole],
+            )
+        return reset_keys
+
+    def printed_file_count(self) -> int:
+        return sum(1 for rec in self.records if rec.get("print_count", 0) > 0)
+
+    def append_batch(self, items: list, print_counts: dict[str, int] | None = None) -> list:
         if not items:
             return []
         start = len(self.records)
@@ -1664,6 +1740,8 @@ class GalleryListModel(QAbstractListModel):
         jobs = []
         for offset, info in enumerate(items):
             row = start + offset
+            norm_key = normalize_file_key(info["path"])
+            p_count = int(print_counts.get(norm_key, 0)) if print_counts else 0
             rec = {
                 "row": row,
                 "path": info["path"],
@@ -1678,8 +1756,10 @@ class GalleryListModel(QAbstractListModel):
                 "size_mm": (0.0, 0.0, 0.0),
                 "triangles": 0,
                 "error": "",
+                "print_count": p_count,
             }
             self.records.append(rec)
+            self._path_to_row[norm_key] = row
             jobs.append({
                 "row": row,
                 "path": info["path"],
@@ -1722,17 +1802,28 @@ class GalleryFilterProxyModel(QSortFilterProxyModel):
     SORT_SIZE_DESC = 2
     SORT_TRIS_DESC = 3
     SORT_FOLDER_ASC = 4
+    SORT_PRINT_DESC = 5
+
+    FILTER_ALL = 0
+    FILTER_UNPRINTED = 1
+    FILTER_PRINTED = 2
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._query = ""
         self._sort_mode = self.SORT_NAME_ASC
+        self._print_filter = self.FILTER_ALL
         self.setDynamicSortFilter(True)
 
     def set_query(self, text: str):
         q = text.strip().lower()
         if q != self._query:
             self._query = q
+            self.invalidateFilter()
+
+    def set_print_filter(self, mode: int):
+        if mode != self._print_filter:
+            self._print_filter = mode
             self.invalidateFilter()
 
     def set_sort_mode(self, mode: int):
@@ -1742,12 +1833,16 @@ class GalleryFilterProxyModel(QSortFilterProxyModel):
             self.sort(0, Qt.AscendingOrder)
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
-        if not self._query:
-            return True
         src = self.sourceModel()
         if not isinstance(src, GalleryListModel):
             return True
         rec = src.records[source_row]
+        if self._print_filter == self.FILTER_PRINTED and rec.get("print_count", 0) <= 0:
+            return False
+        if self._print_filter == self.FILTER_UNPRINTED and rec.get("print_count", 0) > 0:
+            return False
+        if not self._query:
+            return True
         return (self._query in rec["name_lower"]) or (self._query in rec["rel_lower"])
 
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
@@ -1768,6 +1863,12 @@ class GalleryFilterProxyModel(QSortFilterProxyModel):
         if m == self.SORT_FOLDER_ASC:
             if a["rel_lower"] != b["rel_lower"]:
                 return a["rel_lower"] < b["rel_lower"]
+            return a["name_lower"] < b["name_lower"]
+        if m == self.SORT_PRINT_DESC:
+            pa = a.get("print_count", 0)
+            pb = b.get("print_count", 0)
+            if pa != pb:
+                return pa > pb
             return a["name_lower"] < b["name_lower"]
         return a["name_lower"] < b["name_lower"]
 
@@ -1803,6 +1904,7 @@ class ModelCardDelegate(QStyledItemDelegate):
         is_hover = bool(option.state & QStyle.State_MouseOver)
 
         # Card surface & border
+        print_count = rec.get("print_count", 0)
         if is_selected:
             bg_col = QColor("#1e2d42")
             border_col = QColor("#38bdf8")
@@ -1810,6 +1912,10 @@ class ModelCardDelegate(QStyledItemDelegate):
         elif is_hover:
             bg_col = QColor("#1c2636")
             border_col = QColor("#4e8fd9")
+            border_w = 1.2
+        elif print_count > 0:
+            bg_col = QColor("#152329")
+            border_col = QColor("#21634c")
             border_w = 1.2
         else:
             bg_col = QColor("#161e2a")
@@ -1888,6 +1994,17 @@ class ModelCardDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(t_rect, 5, 5)
             painter.setPen(QColor("#cbd5e1"))
             painter.drawText(t_rect, Qt.AlignCenter, tri_txt)
+
+        # Bottom-left printed status badge
+        if print_count > 0:
+            p_txt = f"✓ Đã in ×{print_count}"
+            pw_b = fm_badge.horizontalAdvance(p_txt) + 14
+            p_rect = QRectF(thumb_rect.left() + 6, thumb_rect.bottom() - 25, pw_b, 19)
+            painter.setPen(QPen(QColor(52, 211, 153, 185), 1.0))
+            painter.setBrush(QColor(6, 78, 59, 225))
+            painter.drawRoundedRect(p_rect, 5, 5)
+            painter.setPen(QColor("#6ee7b7"))
+            painter.drawText(p_rect, Qt.AlignCenter, p_txt)
 
         # Filename title
         text_left = outer.left() + pad
@@ -2083,6 +2200,137 @@ def apply_windows_dark_titlebar(hwnd: int):
         dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 34, ctypes.byref(border_col), ctypes.sizeof(border_col))
     except Exception:
         pass
+
+
+class PrintCountDialog(QDialog):
+    """Sleek Dark Studio dialog for setting a model's print count."""
+    def __init__(self, filename: str, current_count: int = 0, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Đặt số lần đã in")
+        self.setFixedWidth(400)
+        self.result_value = max(0, int(current_count))
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
+        hdr = QLabel("SỐ LẦN ĐÃ IN")
+        hdr.setObjectName("sectionTitle")
+        lay.addWidget(hdr)
+
+        file_lbl = QLabel()
+        file_lbl.setStyleSheet(
+            "color:#e2e8f0; font-size:9.5pt; font-weight:600; "
+            "background:#131a24; border:1px solid #222e3f; border-radius:8px; padding:7px 10px;"
+        )
+        file_lbl.setText(QFontMetrics(QFont("Segoe UI", 9, QFont.DemiBold)).elidedText(filename, Qt.ElideMiddle, 336))
+        file_lbl.setToolTip(filename)
+        lay.addWidget(file_lbl)
+
+        # Custom dark stepper box (no ugly white native spinbox arrows)
+        stepper_frame = QFrame()
+        stepper_frame.setStyleSheet(
+            "QFrame { background:#0f1620; border:1px solid #263549; border-radius:10px; }"
+        )
+        s_lay = QHBoxLayout(stepper_frame)
+        s_lay.setContentsMargins(8, 8, 8, 8)
+        s_lay.setSpacing(8)
+
+        btn_minus = QPushButton("−")
+        btn_minus.setFixedSize(42, 42)
+        btn_minus.setCursor(Qt.PointingHandCursor)
+        btn_minus.setStyleSheet(
+            "QPushButton { background:#182231; border:1px solid #2b3c52; border-radius:8px; "
+            "font-size:15pt; font-weight:700; color:#cbd5e1; padding:0; }"
+            "QPushButton:hover { background:#233246; border:1px solid #38bdf8; color:#ffffff; }"
+        )
+        btn_minus.clicked.connect(lambda: self._step(-1))
+
+        self.val_edit = QLineEdit(str(self.result_value if self.result_value > 0 else 1))
+        self.val_edit.setAlignment(Qt.AlignCenter)
+        self.val_edit.setValidator(QIntValidator(0, 9999, self))
+        self.val_edit.setFixedHeight(42)
+        self.val_edit.setStyleSheet(
+            "QLineEdit { background:#0b1017; border:1px solid #28364a; border-radius:8px; "
+            "font-size:16pt; font-weight:700; color:#f8fafc; padding:0 10px; }"
+            "QLineEdit:focus { border:1px solid #38bdf8; background:#0e1520; }"
+        )
+        self.val_edit.returnPressed.connect(self._on_accept)
+
+        btn_plus = QPushButton("+")
+        btn_plus.setFixedSize(42, 42)
+        btn_plus.setCursor(Qt.PointingHandCursor)
+        btn_plus.setStyleSheet(
+            "QPushButton { background:rgba(5,150,105,0.28); border:1px solid #34d399; border-radius:8px; "
+            "font-size:15pt; font-weight:700; color:#6ee7b7; padding:0; }"
+            "QPushButton:hover { background:rgba(16,185,129,0.45); color:#ffffff; }"
+        )
+        btn_plus.clicked.connect(lambda: self._step(1))
+
+        s_lay.addWidget(btn_minus)
+        s_lay.addWidget(self.val_edit, 1)
+        s_lay.addWidget(btn_plus)
+        lay.addWidget(stepper_frame)
+
+        # Quick preset pills
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        preset_lbl = QLabel("Chọn nhanh:")
+        preset_lbl.setObjectName("muted")
+        preset_row.addWidget(preset_lbl)
+        for label, val in (("0 (Reset)", 0), ("1", 1), ("2", 2), ("5", 5), ("10", 10)):
+            b = QPushButton(label)
+            b.setObjectName("printResetBtn" if val == 0 else "miniBtn")
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, v=val: self._set_val(v))
+            preset_row.addWidget(b)
+        preset_row.addStretch()
+        lay.addLayout(preset_row)
+
+        # Action buttons
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch()
+        btn_cancel = QPushButton("Hủy")
+        btn_cancel.setCursor(Qt.PointingHandCursor)
+        btn_cancel.clicked.connect(self.reject)
+
+        btn_ok = QPushButton("Lưu số lần in")
+        btn_ok.setObjectName("primaryBtn")
+        btn_ok.setCursor(Qt.PointingHandCursor)
+        btn_ok.setDefault(True)
+        btn_ok.clicked.connect(self._on_accept)
+
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_ok)
+        lay.addSpacing(4)
+        lay.addLayout(btn_row)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_dark_titlebar(int(self.winId()))
+        self.val_edit.setFocus()
+        self.val_edit.selectAll()
+
+    def _current_int(self) -> int:
+        txt = self.val_edit.text().strip()
+        try:
+            return max(0, min(9999, int(txt)))
+        except ValueError:
+            return 0
+
+    def _set_val(self, v: int):
+        v = max(0, min(9999, int(v)))
+        self.val_edit.setText(str(v))
+        self.val_edit.setFocus()
+        self.val_edit.selectAll()
+
+    def _step(self, delta: int):
+        self._set_val(self._current_int() + delta)
+
+    def _on_accept(self):
+        self.result_value = self._current_int()
+        self.accept()
 
 
 class SaveLibraryDialog(QDialog):
@@ -2335,6 +2583,7 @@ class STLGallery(QMainWindow):
         self._total_rendered = 0
         self._error_files: list[str] = []
         self._scan_done = True
+        self._print_counts: dict[str, int] = load_print_history()
 
         self._thumb_pipeline = ThumbnailPipeline(self._offscreen_surface, gl_format, self)
         self._thumb_pipeline.results_ready.connect(self._on_thumbnails_ready)
@@ -2465,6 +2714,7 @@ class STLGallery(QMainWindow):
             "Sắp xếp: Dung lượng ↓",
             "Sắp xếp: Số tam giác ↓",
             "Sắp xếp: Thư mục con",
+            "Sắp xếp: Số lần in ↓",
         ])
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
 
@@ -2478,10 +2728,29 @@ class STLGallery(QMainWindow):
         g_lay.addLayout(filter_row)
 
         sub_bar = QHBoxLayout()
-        sub_bar.setSpacing(8)
+        sub_bar.setSpacing(6)
         self.gallery_section_lbl = QLabel("THƯ VIỆN MÔ HÌNH")
         self.gallery_section_lbl.setObjectName("sectionTitle")
         sub_bar.addWidget(self.gallery_section_lbl)
+
+        self._print_filter_group = QButtonGroup(self)
+        self._print_filter_group.setExclusive(True)
+        self.btn_filter_all = QPushButton("Tất cả")
+        self.btn_filter_unprinted = QPushButton("Chưa in")
+        self.btn_filter_printed = QPushButton("Đã in")
+        for btn_f, mode_id in (
+            (self.btn_filter_all, GalleryFilterProxyModel.FILTER_ALL),
+            (self.btn_filter_unprinted, GalleryFilterProxyModel.FILTER_UNPRINTED),
+            (self.btn_filter_printed, GalleryFilterProxyModel.FILTER_PRINTED),
+        ):
+            btn_f.setObjectName("miniToggle")
+            btn_f.setCheckable(True)
+            btn_f.setCursor(Qt.PointingHandCursor)
+            self._print_filter_group.addButton(btn_f, mode_id)
+            sub_bar.addWidget(btn_f)
+        self.btn_filter_all.setChecked(True)
+        self._print_filter_group.idClicked.connect(self._on_print_filter_changed)
+
         sub_bar.addStretch()
 
         zoom_lbl = QLabel("Cỡ thẻ:")
@@ -2521,6 +2790,8 @@ class STLGallery(QMainWindow):
         self.list_view.selectionModel().currentChanged.connect(self._on_selection_changed)
         self.list_view.clicked.connect(self._on_card_clicked)
         self.list_view.verticalScrollBar().valueChanged.connect(self._schedule_visible_priority)
+        self.list_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_view.customContextMenuRequested.connect(self._show_card_context_menu)
 
         g_lay.addWidget(self.list_view, 1)
 
@@ -2678,6 +2949,55 @@ class STLGallery(QMainWindow):
         # OpenGL 3D Studio Viewport
         self.viewport = StudioGLViewport(self)
         v_lay.addWidget(self.viewport, 1)
+
+        # Print Tracking Bar (Mark Printed / Count / Reset)
+        print_bar = QFrame()
+        print_bar.setObjectName("printBar")
+        p_lay = QHBoxLayout(print_bar)
+        p_lay.setContentsMargins(10, 7, 10, 7)
+        p_lay.setSpacing(7)
+
+        p_lbl = QLabel("TRẠNG THÁI IN:")
+        p_lbl.setObjectName("metricLabel")
+        self.print_status_pill = QLabel("Chưa chọn file")
+        self.print_status_pill.setObjectName("printPillIdle")
+
+        self.btn_print_inc = QPushButton("+1 Đã in")
+        self.btn_print_inc.setObjectName("printIncBtn")
+        self.btn_print_inc.setCursor(Qt.PointingHandCursor)
+        self.btn_print_inc.setEnabled(False)
+        self.btn_print_inc.setToolTip("Đánh dấu đã in thêm 1 lần cho file đang xem")
+        self.btn_print_inc.clicked.connect(lambda: self._adjust_current_print_count(1))
+
+        self.btn_print_dec = QPushButton("-1")
+        self.btn_print_dec.setObjectName("miniBtn")
+        self.btn_print_dec.setCursor(Qt.PointingHandCursor)
+        self.btn_print_dec.setEnabled(False)
+        self.btn_print_dec.setToolTip("Giảm số lần đã in đi 1")
+        self.btn_print_dec.clicked.connect(lambda: self._adjust_current_print_count(-1))
+
+        self.btn_print_set = QPushButton("Đặt số lần in")
+        self.btn_print_set.setObjectName("miniBtn")
+        self.btn_print_set.setCursor(Qt.PointingHandCursor)
+        self.btn_print_set.setEnabled(False)
+        self.btn_print_set.setToolTip("Nhập trực tiếp số lần đã in cho file đang chọn")
+        self.btn_print_set.clicked.connect(self._prompt_current_print_count)
+
+        self.btn_print_reset = QPushButton("Reset")
+        self.btn_print_reset.setObjectName("printResetBtn")
+        self.btn_print_reset.setCursor(Qt.PointingHandCursor)
+        self.btn_print_reset.setEnabled(False)
+        self.btn_print_reset.setToolTip("Đưa số lần in của file này về 0 (Chưa in)")
+        self.btn_print_reset.clicked.connect(self._reset_current_print_count)
+
+        p_lay.addWidget(p_lbl)
+        p_lay.addWidget(self.print_status_pill)
+        p_lay.addStretch()
+        p_lay.addWidget(self.btn_print_inc)
+        p_lay.addWidget(self.btn_print_dec)
+        p_lay.addWidget(self.btn_print_set)
+        p_lay.addWidget(self.btn_print_reset)
+        v_lay.addWidget(print_bar)
 
         # Bottom Metric Chips + Mouse Hint
         metrics_row = QHBoxLayout()
@@ -3005,6 +3325,65 @@ class STLGallery(QMainWindow):
                 border: 1px solid #1f2c3e;
                 border-radius: 9px;
             }
+            QFrame#printBar {
+                background: #0f1620;
+                border: 1px solid #1f2c3e;
+                border-radius: 9px;
+            }
+            QLabel#printPillIdle {
+                color: #94a3b8;
+                background: #172130;
+                border: 1px solid #27364a;
+                border-radius: 6px;
+                padding: 3px 10px;
+                font-size: 8.6pt;
+                font-weight: 600;
+            }
+            QLabel#printPillDone {
+                color: #6ee7b7;
+                background: rgba(6, 78, 59, 0.72);
+                border: 1px solid rgba(52, 211, 153, 0.6);
+                border-radius: 6px;
+                padding: 3px 10px;
+                font-size: 8.6pt;
+                font-weight: 700;
+            }
+            QPushButton#printIncBtn {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #10b981);
+                border: 1px solid #34d399;
+                color: #ffffff;
+                padding: 4px 12px;
+                font-size: 8.5pt;
+                font-weight: 700;
+                border-radius: 6px;
+            }
+            QPushButton#printIncBtn:hover {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:1 #34d399);
+            }
+            QPushButton#printIncBtn:disabled {
+                background: #141c27;
+                border: 1px solid #1e2938;
+                color: #55667d;
+            }
+            QPushButton#printResetBtn {
+                background: #2f1820;
+                border: 1px solid #6b2131;
+                color: #fca5a5;
+                padding: 4px 10px;
+                font-size: 8.5pt;
+                font-weight: 600;
+                border-radius: 6px;
+            }
+            QPushButton#printResetBtn:hover {
+                background: #421f2b;
+                border: 1px solid #f87171;
+                color: #fecaca;
+            }
+            QPushButton#printResetBtn:disabled {
+                background: #141c27;
+                border: 1px solid #1e2938;
+                color: #55667d;
+            }
             QLabel#metricLabel {
                 font-size: 7.5pt;
                 font-weight: 700;
@@ -3032,6 +3411,14 @@ class STLGallery(QMainWindow):
             QStatusBar {
                 background: #0d1219;
                 color: #7e93ad;
+                font-size: 8.8pt;
+            }
+            QToolTip {
+                background: #16202e;
+                color: #e6edf7;
+                border: 1px solid #2f4259;
+                border-radius: 6px;
+                padding: 5px 9px;
                 font-size: 8.8pt;
             }
         """)
@@ -3074,6 +3461,152 @@ class STLGallery(QMainWindow):
     def _on_sort_changed(self, idx: int):
         self.proxy_model.set_sort_mode(idx)
         self._schedule_visible_priority()
+
+    def _on_print_filter_changed(self, mode_id: int):
+        self.proxy_model.set_print_filter(mode_id)
+        self._update_gallery_visibility()
+        self._schedule_visible_priority()
+
+    # =========================================================================
+    # PRINT TRACKING (MARK PRINTED / COUNT / RESET)
+    # =========================================================================
+
+    def _get_print_count(self, path: Path | None) -> int:
+        if path is None:
+            return 0
+        return int(self._print_counts.get(normalize_file_key(path), 0))
+
+    def _set_file_print_count(self, path: Path, new_count: int):
+        new_count = max(0, int(new_count))
+        key = normalize_file_key(path)
+        old_count = int(self._print_counts.get(key, 0))
+        if new_count == old_count:
+            return
+        if new_count > 0:
+            self._print_counts[key] = new_count
+        else:
+            self._print_counts.pop(key, None)
+        save_print_history(self._print_counts)
+
+        row = self.list_model.find_row_by_path(path)
+        if row >= 0:
+            self.list_model.set_print_count(row, new_count)
+
+        if self._current_path is not None and normalize_file_key(self._current_path) == key:
+            self._refresh_print_bar()
+
+        self._update_gallery_visibility()
+        if new_count == 0:
+            self.statusBar().showMessage(f"Đã reset trạng thái in của: {path.name}")
+        else:
+            self.statusBar().showMessage(f"Đã đánh dấu in {new_count} lần: {path.name}")
+
+    def _refresh_print_bar(self):
+        has_file = self._current_path is not None
+        count = self._get_print_count(self._current_path)
+        self.btn_print_inc.setEnabled(has_file)
+        self.btn_print_set.setEnabled(has_file)
+        self.btn_print_dec.setEnabled(has_file and count > 0)
+        self.btn_print_reset.setEnabled(has_file and count > 0)
+
+        if not has_file:
+            self.print_status_pill.setText("Chưa chọn file")
+            self.print_status_pill.setObjectName("printPillIdle")
+        elif count > 0:
+            self.print_status_pill.setText(f"✓ Đã in: {count} lần")
+            self.print_status_pill.setObjectName("printPillDone")
+        else:
+            self.print_status_pill.setText("Chưa in")
+            self.print_status_pill.setObjectName("printPillIdle")
+
+        self.print_status_pill.style().unpolish(self.print_status_pill)
+        self.print_status_pill.style().polish(self.print_status_pill)
+
+    def _adjust_current_print_count(self, delta: int):
+        if self._current_path is None:
+            return
+        cur = self._get_print_count(self._current_path)
+        self._set_file_print_count(self._current_path, max(0, cur + delta))
+
+    def _prompt_print_count_for_path(self, path: Path):
+        cur = self._get_print_count(path)
+        dlg = PrintCountDialog(path.name, current_count=cur, parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            self._set_file_print_count(path, dlg.result_value)
+
+    def _prompt_current_print_count(self):
+        if self._current_path is not None:
+            self._prompt_print_count_for_path(self._current_path)
+
+    def _reset_current_print_count(self):
+        if self._current_path is not None:
+            self._set_file_print_count(self._current_path, 0)
+
+    def _reset_all_folder_print_counts(self):
+        printed_total = self.list_model.printed_file_count()
+        if printed_total <= 0:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Reset tất cả lượt in",
+            f"Bạn có chắc muốn reset trạng thái in của toàn bộ {printed_total:,} file đã in trong thư mục đang mở về 0 không?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        reset_keys = self.list_model.reset_all_print_counts()
+        for k in reset_keys:
+            self._print_counts.pop(k, None)
+        save_print_history(self._print_counts)
+        self._refresh_print_bar()
+        self._update_gallery_visibility()
+        self.statusBar().showMessage(f"Đã reset trạng thái in của {len(reset_keys):,} file trong thư mục hiện tại.")
+
+    def _show_card_context_menu(self, pos: QPoint):
+        proxy_idx = self.list_view.indexAt(pos)
+        if not proxy_idx.isValid():
+            return
+        rec = proxy_idx.data(ROLE_RECORD)
+        if not rec:
+            return
+        path: Path = rec["path"]
+        count = rec.get("print_count", 0)
+
+        menu = QMenu(self)
+        act_inc = menu.addAction(
+            f"✓ Đã in thêm 1 lần (hiện tại: {count})" if count > 0 else "✓ Đánh dấu đã in (+1)"
+        )
+        act_inc.triggered.connect(lambda _=False, p=path, c=count: self._set_file_print_count(p, c + 1))
+
+        act_dec = menu.addAction("− Giảm số lần in (-1)")
+        act_dec.setEnabled(count > 0)
+        act_dec.triggered.connect(lambda _=False, p=path, c=count: self._set_file_print_count(p, max(0, c - 1)))
+
+        act_set = menu.addAction("Đặt số lần đã in...")
+        act_set.triggered.connect(lambda _=False, p=path: self._prompt_print_count_for_path(p))
+
+        act_reset = menu.addAction("↺ Reset trạng thái in (về 0)")
+        act_reset.setEnabled(count > 0)
+        act_reset.triggered.connect(lambda _=False, p=path: self._set_file_print_count(p, 0))
+
+        menu.addSeparator()
+        act_orca = menu.addAction("Mở bằng OrcaSlicer")
+        act_orca.triggered.connect(lambda _=False, idx=proxy_idx: (self._load_selected_proxy_index(idx), self._send_to_orcaslicer()))
+
+        act_exp = menu.addAction("Mở vị trí file trong Explorer")
+        act_exp.triggered.connect(lambda _=False, idx=proxy_idx: (self._load_selected_proxy_index(idx), self._open_in_explorer()))
+
+        act_copy = menu.addAction("Chép đường dẫn")
+        act_copy.triggered.connect(lambda _=False, p=path: (QGuiApplication.clipboard().setText(str(p)), self.statusBar().showMessage(f"Đã sao chép đường dẫn: {p}")))
+
+        printed_total = self.list_model.printed_file_count()
+        if printed_total > 0:
+            menu.addSeparator()
+            act_reset_all = menu.addAction(f"↺ Reset tất cả trong thư mục này ({printed_total} file)...")
+            act_reset_all.triggered.connect(self._reset_all_folder_print_counts)
+
+        menu.exec(self.list_view.viewport().mapToGlobal(pos))
 
     # =========================================================================
     # SAVED LIBRARY BOOKMARKS
@@ -3228,6 +3761,7 @@ class STLGallery(QMainWindow):
         self.btn_open_dir.setEnabled(False)
         self.btn_copy_path.setEnabled(False)
         self.btn_save_png.setEnabled(False)
+        self._refresh_print_bar()
 
         self.empty_gallery_lbl.setText("Đang quét thư mục cực nhanh...")
         self.empty_gallery_lbl.setVisible(True)
@@ -3247,7 +3781,7 @@ class STLGallery(QMainWindow):
     def _on_scan_batch(self, session: int, items: list):
         if session != self._session_id:
             return
-        jobs = self.list_model.append_batch(items)
+        jobs = self.list_model.append_batch(items, self._print_counts)
         self._total_discovered += len(items)
         self._update_gallery_visibility()
         self._thumb_pipeline.enqueue_jobs(session, jobs)
@@ -3312,19 +3846,29 @@ class STLGallery(QMainWindow):
         tot = self._total_discovered
         if tot == 0:
             return
-        if self.search_edit.text().strip():
-            self.count_label.setText(f"{vis:,} / {tot:,} mô hình")
+        printed = self.list_model.printed_file_count()
+        printed_suffix = f"  •  Đã in: {printed:,}" if printed > 0 else ""
+        is_filtered = bool(self.search_edit.text().strip()) or (
+            self.proxy_model._print_filter != GalleryFilterProxyModel.FILTER_ALL
+        )
+        if is_filtered:
+            self.count_label.setText(f"{vis:,} / {tot:,} mô hình{printed_suffix}")
         elif not self._scan_done or self._total_rendered < tot:
-            self.count_label.setText(f"{self._total_rendered:,} / {tot:,} đã dựng")
+            self.count_label.setText(f"{self._total_rendered:,} / {tot:,} đã dựng{printed_suffix}")
         else:
-            self.count_label.setText(f"{tot:,} mô hình")
+            self.count_label.setText(f"{tot:,} mô hình{printed_suffix}")
 
     def _update_gallery_visibility(self):
         has_visible = self.proxy_model.rowCount() > 0
         self.list_view.setVisible(has_visible)
         if not has_visible:
             if self._total_discovered > 0:
-                self.empty_gallery_lbl.setText("Không có mô hình nào khớp với từ khóa tìm kiếm.")
+                if self.proxy_model._print_filter == GalleryFilterProxyModel.FILTER_PRINTED:
+                    self.empty_gallery_lbl.setText("Chưa có mô hình nào được đánh dấu Đã in.")
+                elif self.proxy_model._print_filter == GalleryFilterProxyModel.FILTER_UNPRINTED:
+                    self.empty_gallery_lbl.setText("Tất cả mô hình phù hợp đều đã được đánh dấu Đã in!")
+                else:
+                    self.empty_gallery_lbl.setText("Không có mô hình nào khớp với từ khóa tìm kiếm.")
             self.empty_gallery_lbl.setVisible(True)
         else:
             self.empty_gallery_lbl.setVisible(False)
@@ -3383,6 +3927,7 @@ class STLGallery(QMainWindow):
         self.btn_orca.setEnabled(True)
         self.btn_open_dir.setEnabled(True)
         self.btn_copy_path.setEnabled(True)
+        self._refresh_print_bar()
 
         cache_key = f"{path}|{rec['file_size']}|{rec['mtime_ns']}"
         cached_mesh = self._mesh_cache.get(cache_key)
